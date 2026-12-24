@@ -88,11 +88,15 @@ public class HiscoreClient
 			}
 
 			@Override
-			public void onResponse(Call call, Response response) throws IOException
+			public void onResponse(Call call, Response response)
 			{
 				try (response)
 				{
 					future.complete(processResponse(username, response));
+				}
+				catch (Exception ex)
+				{
+					future.completeExceptionally(ex);
 				}
 			}
 		});

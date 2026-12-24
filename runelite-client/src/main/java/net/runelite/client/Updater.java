@@ -24,6 +24,7 @@
  */
 package net.runelite.client;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.hash.HashCode;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
@@ -95,6 +96,48 @@ class Updater
 		{
 			log.error("error updating", ex);
 		}
+	}
+
+	@VisibleForTesting
+	boolean inBackoff(String checksum)
+	{
+		Long updateAttemptTime = configManager.getConfiguration("runelite", "updateAttemptTime", Long.class);
+		if (updateAttemptTime == null)
+		{
+			updateAttemptTime = 0L;
+		}
+
+		String lastUpdateHash = configManager.getConfiguration("runelite", "lastUpdateHash");
+
+		int hours = 1 << Math.min(9, getUpdateAttemptNum()); // 512 hours = ~21 days
+		if (checksum.equals(lastUpdateHash) && Instant.ofEpochMilli(updateAttemptTime).isAfter(Instant.now().minus(hours, ChronoUnit.HOURS)))
+		{
+			log.info("Previous upgrade attempt was at {} (backoff: {} hours), skipping",
+				// logback logs are in local time, so use that to match it
+				LocalTime.from(Instant.ofEpochMilli(updateAttemptTime).atZone(ZoneId.systemDefault())),
+				hours);
+			return true;
+		}
+
+		return false;
+	}
+
+	@VisibleForTesting
+	void recordAttempt(String checksum)
+	{
+		// attempts are counted per update
+		String lastUpdateHash = configManager.getConfiguration("runelite", "lastUpdateHash");
+		int attempts = checksum.equals(lastUpdateHash) ? getUpdateAttemptNum() : 0;
+		configManager.setConfiguration("runelite", "updateAttemptNum", attempts + 1);
+		configManager.setConfiguration("runelite", "updateAttemptTime", System.currentTimeMillis());
+		configManager.setConfiguration("runelite", "lastUpdateHash", checksum);
+		configManager.sendConfig();
+	}
+
+	private int getUpdateAttemptNum()
+	{
+		Integer updateAttemptNum = configManager.getConfiguration("runelite", "updateAttemptNum", Integer.class);
+		return updateAttemptNum == null ? 0 : updateAttemptNum;
 	}
 
 	void tryUpdate()
@@ -170,27 +213,8 @@ class Updater
 			return;
 		}
 
-		Integer updateAttemptNum = configManager.getConfiguration("runelite", "updateNum", Integer.class);
-		if (updateAttemptNum == null)
+		if (inBackoff(checksum))
 		{
-			updateAttemptNum = 0;
-		}
-
-		Long updateAttemptTime = configManager.getConfiguration("runelite", "updateAttemptTime", Long.class);
-		if (updateAttemptTime == null)
-		{
-			updateAttemptTime = 0L;
-		}
-
-		String lastUpdateHash = configManager.getConfiguration("runelite", "lastUpdateHash");
-
-		int hours = 1 << Math.min(9, updateAttemptNum); // 512 hours = ~21 days
-		if (checksum.equals(lastUpdateHash) && Instant.ofEpochMilli(updateAttemptTime).isAfter(Instant.now().minus(hours, ChronoUnit.HOURS)))
-		{
-			log.info("Previous upgrade attempt was at {} (backoff: {} hours), skipping",
-				// logback logs are in local time, so use that to match it
-				LocalTime.from(Instant.ofEpochMilli(updateAttemptTime).atZone(ZoneId.systemDefault())),
-				hours);
 			return;
 		}
 
@@ -221,10 +245,7 @@ class Updater
 
 		// from here and below the update will be attempted. update settings early so a failed
 		// download counts as an attempt.
-		configManager.setConfiguration("runelite", "updateAttemptNum", updateAttemptNum + 1);
-		configManager.setConfiguration("runelite", "updateAttemptTime", System.currentTimeMillis());
-		configManager.setConfiguration("runelite", "lastUpdateHash", checksum);
-		configManager.sendConfig();
+		recordAttempt(checksum);
 
 		try
 		{

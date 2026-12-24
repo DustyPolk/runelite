@@ -48,7 +48,7 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 class ConfigData
 {
-	private final File configPath;
+	private volatile File configPath;
 
 	private final ConcurrentHashMap<String, String> properties;
 	private Map<String, String> patchChanges = new HashMap<>();
@@ -73,6 +73,14 @@ class ConfigData
 
 		properties = new ConcurrentHashMap<>(props.size());
 		props.forEach((k, v) -> properties.put((String) k, (String) v));
+	}
+
+	/**
+	 * Change the file which changes are saved to, for when the profile is renamed.
+	 */
+	void setConfigPath(File configPath)
+	{
+		this.configPath = configPath;
 	}
 
 	String getProperty(String key)
@@ -134,6 +142,7 @@ class ConfigData
 		// multiple clients editing one config data (such as rs profile config) get their data merged
 		// correctly
 
+		final File configPath = this.configPath;
 		File lckFile = new File(configPath.getParentFile(), configPath.getName() + ".lck");
 		try (FileOutputStream lockOut = new FileOutputStream(lckFile);
 			FileChannel lckChannel = lockOut.getChannel())

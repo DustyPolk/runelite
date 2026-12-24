@@ -119,6 +119,10 @@ public class ConfigManager
 	private final ProfileManager profileManager;
 	private final SessionManager sessionManager;
 
+	// Held while config is being saved and uploaded, so that uploads are sent in the order they were made. Always
+	// acquired before the profile lock, which isn't held during uploads as it would block the client on the network.
+	private final Object syncLock = new Object();
+
 	private final ConfigInvocationHandler handler = new ConfigInvocationHandler(this);
 
 	@Getter
@@ -173,39 +177,80 @@ public class ConfigManager
 		// sync the latest config revision from the server
 		if (sessionManager.getAccountSession() != null && newProfile.isSync())
 		{
+			// the remote config is fetched without the lock, to not block the client on the network
+			ConfigProfile current;
 			try (ProfileManager.Lock lock = profileManager.lock())
 			{
-				ConfigProfile profile = lock.findProfile(newProfile.getId());
-				if (profile == null)
-				{
-					log.warn("lost profile while switching!");
-					return;
-				}
+				current = lock.findProfile(newProfile.getId());
+			}
 
+			if (current == null)
+			{
+				log.warn("lost profile while switching!");
+				return;
+			}
+
+			Configuration remoteConfiguration = null;
+			try
+			{
 				List<Profile> profiles = configClient.profiles();
 				if (profiles != null)
 				{
-					syncRemote(lock, profile, profiles);
+					remoteConfiguration = fetchRemote(current, profiles);
 				}
 			}
 			catch (IOException ex)
 			{
 				log.error("error fetching remote profile", ex);
 			}
+
+			if (remoteConfiguration != null)
+			{
+				try (ProfileManager.Lock lock = profileManager.lock())
+				{
+					ConfigProfile profile = lock.findProfile(newProfile.getId());
+					if (profile == null)
+					{
+						log.warn("lost profile while switching!");
+						return;
+					}
+
+					// if the profile was changed by another client in the meantime, what is on disk is newer
+					if (profile.isSync() && profile.getRev() == current.getRev())
+					{
+						applyRemote(lock, profile, remoteConfiguration);
+					}
+				}
+			}
 		}
 
-		ConfigData newData = new ConfigData(ProfileManager.profileConfigFile(newProfile));
-		Set<String> allKeys = new HashSet<>(newData.keySet());
-
-		ConfigData oldData;
-		synchronized (this)
+		ConfigData newData, oldData;
+		// sync lock so that sendConfig doesn't see the profile of one and the config of the other
+		synchronized (syncLock)
 		{
-			handler.invalidate();
-			oldData = configProfile;
-			profile = newProfile;
-			configProfile = newData;
+			try (ProfileManager.Lock lock = profileManager.lock())
+			{
+				// the profile may have been renamed in the meantime, which moves its config file
+				newProfile = lock.findProfile(newProfile.getId());
+				if (newProfile == null)
+				{
+					log.warn("lost profile while switching!");
+					return;
+				}
+
+				newData = new ConfigData(ProfileManager.profileConfigFile(newProfile));
+			}
+
+			synchronized (this)
+			{
+				handler.invalidate();
+				oldData = configProfile;
+				profile = newProfile;
+				configProfile = newData;
+			}
 		}
 
+		Set<String> allKeys = new HashSet<>(newData.keySet());
 		allKeys.addAll(oldData.keySet());
 
 		for (String wholeKey : allKeys)
@@ -306,28 +351,32 @@ public class ConfigManager
 		// synced is the active profile.
 		sendConfig();
 
-		try (ProfileManager.Lock lock = profileManager.lock())
+		// wait for any upload in progress, so that it isn't sent after the profile is deleted
+		synchronized (syncLock)
 		{
-			profile = lock.findProfile(profile.getId());
-			if (profile == null || profile.isSync() == sync)
+			try (ProfileManager.Lock lock = profileManager.lock())
 			{
-				return;
-			}
+				profile = lock.findProfile(profile.getId());
+				if (profile == null || profile.isSync() == sync)
+				{
+					return;
+				}
 
-			profile.setSync(sync);
-			lock.dirty();
+				profile.setSync(sync);
+				lock.dirty();
 
-			if (sync)
-			{
-				// sync the entire profile from disk
-				File from = ProfileManager.profileConfigFile(profile);
-				ConfigData data = new ConfigData(from);
-				ConfigPatch patch = buildConfigPatch(profile.getName(), data.get());
-				configClient.patch(patch, profile.getId());
-			}
-			else
-			{
-				configClient.delete(profile.getId());
+				if (sync)
+				{
+					// sync the entire profile from disk
+					File from = ProfileManager.profileConfigFile(profile);
+					ConfigData data = new ConfigData(from);
+					ConfigPatch patch = buildConfigPatch(profile.getName(), data.get());
+					configClient.patch(patch, profile.getId());
+				}
+				else
+				{
+					configClient.delete(profile.getId());
+				}
 			}
 		}
 	}
@@ -457,7 +506,12 @@ public class ConfigManager
 		configData.patch(configData.swapChanges());
 
 		rsProfile = updateProfile(lock, rsProfile);
-		saveConfiguration(lock, rsProfile, rsProfileConfigProfile);
+		Map<String, String> patch = saveConfiguration(rsProfile, rsProfileConfigProfile);
+		if (shouldUpload(rsProfile, patch))
+		{
+			long rev = invalidateRev(lock, rsProfile);
+			updateRev(lock, rsProfile.getId(), rev, uploadConfiguration(rsProfile, patch));
+		}
 
 		log.info("Finished importing {} keys", keys);
 	}
@@ -649,7 +703,13 @@ public class ConfigManager
 					if (profile.getId() == remoteProfile.getId())
 					{
 						log.debug("Found local profile {} for remote {}", profile, remoteProfile);
-						profile.setName(MoreObjects.firstNonNull(remoteProfile.getName(), ""));
+						String remoteName = MoreObjects.firstNonNull(remoteProfile.getName(), "");
+						// the name of the rsprofile is fixed
+						if (profile.getId() != RSPROFILE_ID && !remoteName.equals(profile.getName()))
+						{
+							// this also moves the config file, which is named after the profile
+							lock.renameProfile(profile, remoteName);
+						}
 						profile.setSync(true);
 						lock.dirty();
 						continue outer;
@@ -696,9 +756,22 @@ public class ConfigManager
 
 	private void syncRemote(ProfileManager.Lock lock, ConfigProfile profile, List<Profile> remoteProfiles)
 	{
+		Configuration remoteConfiguration = fetchRemote(profile, remoteProfiles);
+		if (remoteConfiguration != null)
+		{
+			applyRemote(lock, profile, remoteConfiguration);
+		}
+	}
+
+	/**
+	 * Fetch the remote configuration for a profile, if it is newer than what is on disk.
+	 */
+	@Nullable
+	private Configuration fetchRemote(ConfigProfile profile, List<Profile> remoteProfiles)
+	{
 		if (!profile.isSync())
 		{
-			return;
+			return null;
 		}
 
 		long id = profile.getId();
@@ -714,43 +787,48 @@ public class ConfigManager
 			{
 				log.warn("synced profile {} has no remote!", profile);
 			}
-			return;
+			return null;
 		}
 
 		if (profile.getRev() == remoteProfile.getRev())
 		{
 			log.info("Profile '{}' is up to date", profile.getName());
+			return null;
 		}
-		else
+
+		log.info("Loading remote configuration for profile '{}'", profile.getName());
+
+		try
 		{
-			log.info("Loading remote configuration for profile '{}'", profile.getName());
-
-			try
+			Configuration remoteConfiguration = configClient.get(profile.getId());
+			if (remoteConfiguration == null || remoteConfiguration.getConfig() == null || remoteConfiguration.getConfig().isEmpty())
 			{
-				Configuration remoteConfiguration = configClient.get(profile.getId());
-				if (remoteConfiguration == null || remoteConfiguration.getConfig() == null || remoteConfiguration.getConfig().isEmpty())
-				{
-					log.debug("no remote configuration for {}", profile);
-					return;
-				}
-
-				File configFile = ProfileManager.profileConfigFile(profile);
-				// remote configuration replaces local
-				configFile.delete();
-
-				ConfigData configData = new ConfigData(configFile);
-				configData.putAll(remoteConfiguration.getConfig());
-				configData.patch(configData.swapChanges());
-
-				log.debug("synced remote profile {} rev {} to disk", profile, remoteConfiguration.getRev());
-				profile.setRev(remoteConfiguration.getRev());
-				lock.dirty();
+				log.debug("no remote configuration for {}", profile);
+				return null;
 			}
-			catch (IOException ex)
-			{
-				log.error("unable to load remote configuration for {}", profile, ex);
-			}
+
+			return remoteConfiguration;
 		}
+		catch (IOException ex)
+		{
+			log.error("unable to load remote configuration for {}", profile, ex);
+			return null;
+		}
+	}
+
+	private static void applyRemote(ProfileManager.Lock lock, ConfigProfile profile, Configuration remoteConfiguration)
+	{
+		File configFile = ProfileManager.profileConfigFile(profile);
+		// remote configuration replaces local
+		configFile.delete();
+
+		ConfigData configData = new ConfigData(configFile);
+		configData.putAll(remoteConfiguration.getConfig());
+		configData.patch(configData.swapChanges());
+
+		log.debug("synced remote profile {} rev {} to disk", profile, remoteConfiguration.getRev());
+		profile.setRev(remoteConfiguration.getRev());
+		lock.dirty();
 	}
 
 	public <T extends Config> T getConfig(Class<T> clazz)
@@ -1354,15 +1432,52 @@ public class ConfigManager
 	{
 		eventBus.post(new ConfigSync());
 
+		synchronized (syncLock)
+		{
+			final ConfigProfile profile, rsProfile;
+			final Map<String, String> patch, rsPatch;
+			final boolean upload, rsUpload;
+			long rev = -1L, rsRev = -1L;
+			try (ProfileManager.Lock lock = profileManager.lock())
+			{
+				// since we hold references to profiles outside of the lock, they are stale.
+				// fetch the latest version.
+				this.profile = profile = updateProfile(lock, this.profile);
+				this.rsProfile = rsProfile = updateProfile(lock, this.rsProfile);
+
+				patch = saveConfiguration(profile, configProfile);
+				rsPatch = saveConfiguration(rsProfile, rsProfileConfigProfile);
+
+				upload = shouldUpload(profile, patch);
+				if (upload)
+				{
+					rev = invalidateRev(lock, profile);
+				}
+
+				rsUpload = shouldUpload(rsProfile, rsPatch);
+				if (rsUpload)
+				{
+					rsRev = invalidateRev(lock, rsProfile);
+				}
+			}
+
+			if (upload)
+			{
+				syncConfiguration(profile, patch, rev);
+			}
+			if (rsUpload)
+			{
+				syncConfiguration(rsProfile, rsPatch, rsRev);
+			}
+		}
+	}
+
+	private void syncConfiguration(ConfigProfile profile, Map<String, String> patch, long rev)
+	{
+		ConfigPatchResult patchResult = uploadConfiguration(profile, patch);
 		try (ProfileManager.Lock lock = profileManager.lock())
 		{
-			// since we hold references to profiles outside of the lock, they are stale.
-			// fetch the latest version.
-			profile = updateProfile(lock, profile);
-			rsProfile = updateProfile(lock, rsProfile);
-
-			saveConfiguration(lock, profile, configProfile);
-			saveConfiguration(lock, rsProfile, rsProfileConfigProfile);
+			updateRev(lock, profile.getId(), rev, patchResult);
 		}
 	}
 
@@ -1386,55 +1501,87 @@ public class ConfigManager
 		return p;
 	}
 
-	private void saveConfiguration(ProfileManager.Lock lock, ConfigProfile profile, ConfigData data)
+	/**
+	 * Save pending changes to disk. The profile lock must be held.
+	 *
+	 * @return the changes which were saved
+	 */
+	private static Map<String, String> saveConfiguration(ConfigProfile profile, ConfigData data)
 	{
 		Map<String, String> patch = data.swapChanges();
 
-		if (patch.isEmpty())
+		if (!patch.isEmpty())
 		{
+			log.debug("Saving profile {} (patch size: {})", profile.getName(), patch.size());
+
+			// the profile may have been renamed since the config was loaded
+			data.setConfigPath(ProfileManager.profileConfigFile(profile));
+			data.patch(patch);
+		}
+
+		return patch;
+	}
+
+	private boolean shouldUpload(ConfigProfile profile, Map<String, String> patch)
+	{
+		return !patch.isEmpty() && profile.isSync() && sessionManager.getAccountSession() != null;
+	}
+
+	/**
+	 * Upload changes to the server, and wait for the result.
+	 *
+	 * @return the result, or null if the upload failed
+	 */
+	@Nullable
+	private ConfigPatchResult uploadConfiguration(ConfigProfile profile, Map<String, String> patch)
+	{
+		try
+		{
+			return configClient.patch(buildConfigPatch(profile.isInternal() ? profile.getName() : null, patch), profile.getId()).get();
+		}
+		catch (ExecutionException | InterruptedException e)
+		{
+			log.error("error applying incremental patch", e);
+			return null;
+		}
+	}
+
+	/**
+	 * Set the rev of a profile to -1, which forces a reload on next start, until its changes are uploaded. This also
+	 * allows detecting if another client replaces the config on disk during the upload.
+	 *
+	 * @return the rev prior to the upload
+	 */
+	private static long invalidateRev(ProfileManager.Lock lock, ConfigProfile profile)
+	{
+		long rev = profile.getRev();
+		profile.setRev(-1L);
+		lock.dirty();
+		return rev;
+	}
+
+	private static void updateRev(ProfileManager.Lock lock, long profileId, long prevRev, @Nullable ConfigPatchResult patchResult)
+	{
+		ConfigProfile profile = lock.findProfile(profileId);
+		if (patchResult == null || profile == null || !profile.isSync() || profile.getRev() != -1L)
+		{
+			// the upload failed, or the profile was deleted or changed during the upload
 			return;
 		}
 
-		log.debug("Saving profile {} (patch size: {})", profile.getName(), patch.size());
-
-		if (profile.isSync() && sessionManager.getAccountSession() != null)
+		long oldRev = patchResult.getRev() - 1;
+		long newRev = patchResult.getRev();
+		if (oldRev == prevRev)
 		{
-			try
-			{
-				ConfigPatchResult patchResult = configClient.patch(buildConfigPatch(profile.isInternal() ? profile.getName() : null, patch), profile.getId()).get();
-				if (patchResult == null)
-				{
-					profile.setRev(-1L);
-				}
-				else
-				{
-					long oldRev = patchResult.getRev() - 1;
-					long newRev = patchResult.getRev();
-
-					if (oldRev == profile.getRev())
-					{
-						profile.setRev(newRev);
-						log.debug("incremental patch applied {} -> {}", oldRev, newRev);
-					}
-					else
-					{
-						// version on disk now mismatches the remote config. Set rev as -1 to force a reload
-						// on next start.
-						log.debug("rev mismatch {} != {}, invalidating", oldRev, newRev);
-						profile.setRev(-1L);
-					}
-				}
-				lock.dirty();
-			}
-			catch (ExecutionException | InterruptedException e)
-			{
-				profile.setRev(-1L);
-				lock.dirty();
-				log.error("error applying incremental patch", e);
-			}
+			profile.setRev(newRev);
+			lock.dirty();
+			log.debug("incremental patch applied {} -> {}", oldRev, newRev);
 		}
-
-		data.patch(patch);
+		else
+		{
+			// version on disk now mismatches the remote config, leave the rev as -1
+			log.debug("rev mismatch {} != {}, invalidating", oldRev, prevRev);
+		}
 	}
 
 	private static ConfigPatch buildConfigPatch(@Nullable String profileName, Map<String, String> patchChanges)
