@@ -1,0 +1,54 @@
+plugins {
+	id 'java'
+}
+
+repositories {
+	mavenLocal()
+	maven {
+		url = 'https://repo.runelite.net'
+		content {
+			includeGroupByRegex("net\\.runelite.*")
+		}
+	}
+	mavenCentral()
+}
+
+// The official released client, not the fork this directory lives in.
+def runeLiteVersion = 'latest.release'
+// Optional: a 117 HD jar to run alongside, see run-with-117hd.sh
+def hdJar = project.findProperty('hdJar')
+
+dependencies {
+	compileOnly group: 'net.runelite', name: 'client', version: runeLiteVersion
+
+	compileOnly 'org.projectlombok:lombok:1.18.30'
+	annotationProcessor 'org.projectlombok:lombok:1.18.30'
+
+	testImplementation 'junit:junit:4.13.2'
+	testImplementation 'org.mockito:mockito-core:3.1.0'
+	testImplementation('com.google.inject.extensions:guice-testlib:4.1.0') {
+		exclude group: 'com.google.inject', module: 'guice' // RuneLite uses the no_aop variant
+	}
+	testImplementation group: 'net.runelite', name: 'client', version: runeLiteVersion
+	testImplementation group: 'net.runelite', name: 'jshell', version: runeLiteVersion
+
+	if (hdJar) {
+		testRuntimeOnly files(hdJar)
+	}
+}
+
+group = 'cinematicgraphics'
+version = '1.0.0'
+
+tasks.withType(JavaCompile).configureEach {
+	options.encoding = 'UTF-8'
+	options.release.set(11)
+}
+
+tasks.register('run', JavaExec) {
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'cinematicgraphics.CinematicGraphicsPluginTest'
+
+	jvmArgs '-ea'
+	args '--developer-mode'
+}
