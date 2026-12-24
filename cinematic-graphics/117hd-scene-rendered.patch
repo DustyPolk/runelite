@@ -1,0 +1,48 @@
+diff --git a/src/main/java/rs117/hd/renderer/zone/ZoneRenderer.java b/src/main/java/rs117/hd/renderer/zone/ZoneRenderer.java
+index 7c8140b..75cd91f 100644
+--- a/src/main/java/rs117/hd/renderer/zone/ZoneRenderer.java
++++ b/src/main/java/rs117/hd/renderer/zone/ZoneRenderer.java
+@@ -27,6 +27,7 @@ package rs117.hd.renderer.zone;
+ import com.google.inject.Injector;
+ import java.io.IOException;
+ import java.util.Arrays;
++import java.util.Map;
+ import java.util.Set;
+ import javax.inject.Inject;
+ import javax.inject.Singleton;
+@@ -35,7 +36,9 @@ import net.runelite.api.*;
+ import net.runelite.api.events.*;
+ import net.runelite.api.hooks.*;
+ import net.runelite.client.callback.ClientThread;
++import net.runelite.client.eventbus.EventBus;
+ import net.runelite.client.eventbus.Subscribe;
++import net.runelite.client.events.PluginMessage;
+ import net.runelite.client.ui.DrawManager;
+ import org.lwjgl.opengl.*;
+ import rs117.hd.HdPlugin;
+@@ -110,6 +113,9 @@ public class ZoneRenderer implements Renderer {
+ 	@Inject
+ 	private Client client;
+ 
++	@Inject
++	private EventBus eventBus;
++
+ 	@Inject
+ 	private ClientThread clientThread;
+ 
+@@ -1364,6 +1370,15 @@ public class ZoneRenderer implements Renderer {
+ 				directionalShadowPass();
+ 				scenePass();
+ 				sceneFboValid = true;
++
++				// Let other plugins draw over the finished scene. Depth is only comparable in perspective mode.
++				if (!plugin.orthographicProjection) {
++					eventBus.post(new PluginMessage("117hd", "scene-rendered", Map.of(
++						"framebuffer", plugin.fboScene,
++						"width", plugin.sceneResolution[0],
++						"height", plugin.sceneResolution[1]
++					)));
++				}
+ 			}
+ 
+ 			if (sceneFboValid && plugin.sceneResolution != null && plugin.sceneViewport != null) {
