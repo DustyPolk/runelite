@@ -24,8 +24,10 @@
  */
 package net.runelite.client.config;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.primitives.Longs;
 import com.google.gson.Gson;
-import com.google.gson.JsonSyntaxException;
+import com.google.gson.JsonParseException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
@@ -37,11 +39,21 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.RequiredArgsConstructor;
@@ -54,14 +66,26 @@ import net.runelite.client.RuneLite;
 @Slf4j
 public class ProfileManager
 {
-	private static final File PROFILES_DIR = new File(RuneLite.RUNELITE_DIR, "profiles2");
-	private static final File PROFILES = new File(PROFILES_DIR, "profiles.json");
+	// <name>-<id>.properties, where the id may be negative
+	private static final Pattern PROFILE_FILE_PATTERN = Pattern.compile("(.*?)-(-?\\d+)\\.properties");
+
+	private static File profilesDir;
 
 	private final Gson gson;
 
+	// File locks are held on behalf of the entire JVM, and so can't exclude other threads in this client
+	private final ReentrantLock threadLock = new ReentrantLock();
+
 	static
 	{
-		PROFILES_DIR.mkdirs();
+		setProfilesDir(new File(RuneLite.RUNELITE_DIR, "profiles2"));
+	}
+
+	@VisibleForTesting
+	static void setProfilesDir(File dir)
+	{
+		dir.mkdirs();
+		profilesDir = dir;
 	}
 
 	public class Lock implements AutoCloseable
@@ -75,40 +99,161 @@ public class ProfileManager
 		@SneakyThrows
 		public Lock()
 		{
-			lockFile = new File(PROFILES_DIR, "profiles.lck");
-			lockOut = new FileOutputStream(lockFile);
-			lockChannel = lockOut.getChannel();
-			lockChannel.lock();
-			profiles = new ArrayList<>(load());
+			if (threadLock.isHeldByCurrentThread())
+			{
+				// a nested lock would have its own copy of the profiles, which the outer lock would then overwrite
+				throw new IllegalStateException("profile lock is already held by this thread");
+			}
+
+			threadLock.lock();
+			FileOutputStream out = null;
+			try
+			{
+				lockFile = new File(profilesDir, "profiles.lck");
+				out = new FileOutputStream(lockFile);
+				lockOut = out;
+				lockChannel = lockOut.getChannel();
+				lockChannel.lock();
+				profiles = new ArrayList<>(load());
+			}
+			catch (Throwable t)
+			{
+				try
+				{
+					if (out != null)
+					{
+						out.close();
+					}
+				}
+				finally
+				{
+					threadLock.unlock();
+				}
+				throw t;
+			}
 		}
 
 		private List<ConfigProfile> load()
 		{
-			try (FileInputStream in = new FileInputStream(PROFILES))
+			File profilesFile = new File(profilesDir, "profiles.json");
+			try (FileInputStream in = new FileInputStream(profilesFile))
 			{
-				return gson.fromJson(new InputStreamReader(in, StandardCharsets.UTF_8), Profiles.class)
-					.getProfiles();
+				Profiles profilesData = gson.fromJson(new InputStreamReader(in, StandardCharsets.UTF_8), Profiles.class);
+				if (profilesData != null && profilesData.getProfiles() != null)
+				{
+					return profilesData.getProfiles();
+				}
+				log.error("profiles file is empty");
 			}
 			catch (FileNotFoundException ex)
 			{
 				return Collections.emptyList();
 			}
-			catch (IOException | JsonSyntaxException e)
+			catch (IOException | JsonParseException e)
 			{
 				log.error("unable to read profiles", e);
+			}
+
+			return recover(profilesFile);
+		}
+
+		/**
+		 * Rebuild the profile list from the profile properties files on disk. The sync state, order, and
+		 * rsprofile defaults are lost. Previously deleted profiles, whose files are kept as a backup, are restored.
+		 */
+		private List<ConfigProfile> recover(File profilesFile)
+		{
+			try
+			{
+				Files.copy(profilesFile.toPath(), new File(profilesDir, "profiles.json.corrupt").toPath(), StandardCopyOption.REPLACE_EXISTING);
+			}
+			catch (IOException e)
+			{
+				log.warn("unable to backup corrupt profiles", e);
+			}
+
+			File[] files = profilesDir.listFiles((dir, name) -> PROFILE_FILE_PATTERN.matcher(name).matches());
+			if (files == null)
+			{
 				return Collections.emptyList();
 			}
+
+			// most recently used first
+			Map<File, Long> lastModified = new HashMap<>();
+			for (File file : files)
+			{
+				lastModified.put(file, file.lastModified());
+			}
+			Arrays.sort(files, Comparator.<File, Long>comparing(lastModified::get).reversed());
+
+			Map<Long, ConfigProfile> recovered = new LinkedHashMap<>();
+			boolean active = false;
+			for (File file : files)
+			{
+				Matcher matcher = PROFILE_FILE_PATTERN.matcher(file.getName());
+				if (!matcher.matches())
+				{
+					continue;
+				}
+
+				Long id = Longs.tryParse(matcher.group(2));
+				if (id == null || recovered.containsKey(id))
+				{
+					continue;
+				}
+
+				ConfigProfile profile = new ConfigProfile(id);
+				profile.setName(matcher.group(1));
+				profile.setRev(-1);
+				profile.setDefaultForRsProfiles(new ArrayList<>());
+				if (!active && !profile.isInternal())
+				{
+					profile.setActive(true);
+					active = true;
+				}
+				recovered.put(id, profile);
+			}
+
+			log.info("Recovered {} profiles from disk", recovered.size());
+			modified = true;
+			return new ArrayList<>(recovered.values());
 		}
 
 		@Override
 		@SneakyThrows
 		public void close()
 		{
+			try
+			{
+				save();
+			}
+			finally
+			{
+				release();
+			}
+		}
+
+		private void release() throws IOException
+		{
+			try
+			{
+				lockOut.close();
+				lockFile.delete();
+			}
+			finally
+			{
+				threadLock.unlock();
+			}
+		}
+
+		private void save() throws IOException
+		{
 			if (modified)
 			{
 				log.debug("saving {} profiles", profiles.size());
 
-				File tempFile = File.createTempFile("runelite_profiles", null, PROFILES_DIR);
+				File profilesFile = new File(profilesDir, "profiles.json");
+				File tempFile = File.createTempFile("runelite_profiles", null, profilesDir);
 				try (FileOutputStream out = new FileOutputStream(tempFile);
 					FileChannel channel = out.getChannel();
 					OutputStreamWriter writer = new OutputStreamWriter(out, StandardCharsets.UTF_8))
@@ -122,17 +267,14 @@ public class ProfileManager
 
 				try
 				{
-					Files.move(tempFile.toPath(), PROFILES.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+					Files.move(tempFile.toPath(), profilesFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
 				}
 				catch (AtomicMoveNotSupportedException ex)
 				{
 					log.debug("atomic move not supported", ex);
-					Files.move(tempFile.toPath(), PROFILES.toPath(), StandardCopyOption.REPLACE_EXISTING);
+					Files.move(tempFile.toPath(), profilesFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
 				}
 			}
-
-			lockOut.close();
-			lockFile.delete();
 		}
 
 		public List<ConfigProfile> getProfiles()
@@ -195,30 +337,31 @@ public class ProfileManager
 		public void renameProfile(ConfigProfile profile, String name)
 		{
 			File oldFile = profileConfigFile(profile);
-			profile.setName(name);
-			modified = true;
-			File newFile = profileConfigFile(profile);
-
-			if (!oldFile.exists())
-			{
-				// no config file is valid if the profile hasn't been used yet.
-				log.info("Old profile file {} does not exist", oldFile.getName());
-				return;
-			}
+			File newFile = profileConfigFile(name, profile.getId());
 
 			try
 			{
-				Files.move(
-					oldFile.toPath(),
-					newFile.toPath(),
-					StandardCopyOption.REPLACE_EXISTING
-				);
-				log.info("Renamed profile file {} to {}", oldFile.getName(), newFile.getName());
+				Path newPath = newFile.toPath();
+				if (oldFile.exists())
+				{
+					Files.move(oldFile.toPath(), newPath, StandardCopyOption.REPLACE_EXISTING);
+					log.info("Renamed profile file {} to {}", oldFile.getName(), newFile.getName());
+				}
+				else
+				{
+					// no config file is valid if the profile hasn't been used yet.
+					log.info("Old profile file {} does not exist", oldFile.getName());
+				}
 			}
-			catch (IOException e)
+			catch (IOException | InvalidPathException e)
 			{
+				// keep the old name, as otherwise the profile would lose its config file
 				log.error("error renaming profile", e);
+				return;
 			}
+
+			profile.setName(name);
+			modified = true;
 		}
 
 		public void dirty()
@@ -234,6 +377,11 @@ public class ProfileManager
 
 	public static File profileConfigFile(ConfigProfile profile)
 	{
-		return new File(PROFILES_DIR, profile.getName() + "-" + profile.getId() + ".properties");
+		return profileConfigFile(profile.getName(), profile.getId());
+	}
+
+	private static File profileConfigFile(String name, long id)
+	{
+		return new File(profilesDir, name + "-" + id + ".properties");
 	}
 }
